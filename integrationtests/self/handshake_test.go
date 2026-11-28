@@ -263,6 +263,61 @@ func TestClientHandshakeCompleteSkipsTLSFailure(t *testing.T) {
 	}
 }
 
+// cancelDialOnLocalClose lets Dial select cancellation after the worker has
+// chosen its close reason and before it sends the close to the peer.
+type cancelDialOnLocalClose struct{ cancel context.CancelFunc }
+
+func (r cancelDialOnLocalClose) RecordEvent(event qlogwriter.Event) {
+	if e, ok := event.(qlog.ConnectionClosed); ok && e.Initiator == qlog.InitiatorLocal {
+		r.cancel()
+		synctest.Wait()
+	}
+}
+
+func (cancelDialOnLocalClose) Close() error { return nil }
+
+func TestClientHandshakeCancellationKeepsSelectedTLSClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientUDP, serverUDP, closeLink := newSimnetLink(t, time.Millisecond)
+		defer closeLink(t)
+		server := &quic.Transport{Conn: serverUDP}
+		defer server.Close()
+		listener, err := server.ListenEarly(getTLSConfig(), nil)
+		require.NoError(t, err)
+		defer listener.Close()
+		client := &quic.Transport{Conn: clientUDP}
+		defer client.Close()
+
+		ctx, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		dialCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		clientTLS := getTLSClientConfig()
+		clientTLS.VerifyConnection = func(tls.ConnectionState) error { return errors.New("rejected server certificate") }
+		result := make(chan error, 1)
+		go func() {
+			_, err := client.Dial(dialCtx, listener.Addr(), clientTLS, &quic.Config{
+				OnClientHandshakeComplete: func() { t.Error("failed verification completed the handshake") },
+				Tracer:                    newTracer(cancelDialOnLocalClose{cancel}),
+			})
+			result <- err
+		}()
+		peer, err := listener.Accept(ctx)
+		require.NoError(t, err)
+		defer peer.CloseWithError(0, "")
+		require.ErrorIs(t, <-result, context.Canceled)
+		select {
+		case <-peer.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("peer did not receive the selected TLS close")
+		}
+		closeErr, ok := errors.AsType[*quic.TransportError](context.Cause(peer.Context()))
+		require.True(t, ok)
+		require.True(t, closeErr.Remote)
+		require.Equal(t, quic.TransportErrorCode(0x12a), closeErr.ErrorCode) // CRYPTO_ERROR with TLS bad_certificate
+	})
+}
+
 // dialSelectContext holds the dialer's select until the peer has observed the
 // finished handshake. Its Done channel is then ready alongside HandshakeComplete.
 type dialSelectContext struct {
