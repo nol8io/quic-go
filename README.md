@@ -121,16 +121,20 @@ these changes.
 5. **Client handshake completion.** `Config.OnClientHandshakeComplete` lets a dialer
    choose how to close a cancelled connection during handoff. It runs at most once on
    the client worker when local TLS completes, before `Transport.Dial` returns the
-   connection; a 0-RTT `DialEarly` can return before it runs. It needs no packet tracer.
+   connection. A 0-RTT `DialEarly` can return before it runs. If local TLS verification
+   fails after that early return, the callback never runs. The hook needs no packet tracer.
+   - The SDK team reviews changes to the fork's scope in the Go design. For this
+     hook, tag the reviewed merge on `master` and update both SDK module pins to
+     that tag before merging the SDK change. [Go design §7](https://nol8.atlassian.net/wiki/spaces/RD/pages/425230360) · [ARG-150 release handoff](https://nol8.atlassian.net/browse/ARG-150?focusedCommentId=23253)
    - It's a candidate for an upstream proposal: a client hook that runs once local TLS
      completes and before `Dial` returns, without a tracer. Once a sync brings such a
      hook, the SDK moves to it. The next fork release then removes this field, its copy
      in `populateConfig` in `config.go`, its call in `handleHandshakeComplete` in
-     `connection.go` (marked `nol8 (change 5)`), its tests in `config_test.go` and
-     `integrationtests/self/handshake_test.go`, this entry, its bullet under "Why it
-     exists", its condition under "End of life", its mention in the count of library
-     changes at the top, and its row in `nol8/PATCHES.md`. Until the SDK has moved,
-     syncs keep the field.
+     `connection.go` (marked `nol8 (change 5)`), its tests in `config_test.go`,
+     `connection_test.go` and `integrationtests/self/handshake_test.go`, this entry,
+     its bullet under "Why it exists", its condition under "End of life", its mention
+     in the count of library changes at the top, and its row in `nol8/PATCHES.md`.
+     Until the SDK has moved, syncs keep the field.
 
 To see the full delta, fetch the upstream release named in
 `nol8/UPSTREAM`, without upstream's other tags, and compare it with `master`. Most of the

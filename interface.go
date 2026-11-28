@@ -220,19 +220,16 @@ type Config struct {
 	// the handshake completes, so the callback can run after it returns, or not
 	// at all if the handshake then fails.
 	//
-	// The callback having run doesn't mean the dial returns the connection: if
-	// the dial's context is cancelled, or the connection fails, before the dial
-	// observes completion, the dial returns an error, and on cancellation it
-	// destroys the connection without sending CONNECTION_CLOSE. A caller that
-	// must own the close once the callback has run therefore dials with a
-	// context it never cancels and interrupts the dial another way, and only
-	// while the callback has not run, such as by closing the Transport. Closing
-	// the Transport also destroys its connections without sending
-	// CONNECTION_CLOSE, so the interruption and the callback must agree, for
-	// example through one compare-and-swap, on which of them acts. Once the
-	// interruption has won, the dial can still return the connection, closed or
-	// about to close, so the caller treats any connection returned after that as
-	// ended.
+	// When handshake completion and cancellation or connection failure are
+	// both ready, the dial can return either the connection or an error. If
+	// the dial selects cancellation, it destroys the connection without
+	// sending CONNECTION_CLOSE.
+	//
+	// A caller that needs to own the close once the callback runs can dial
+	// with a context that stays live and use a compare-and-swap to decide
+	// whether cancellation or the callback owns the close. If cancellation
+	// wins, closing a dedicated Transport silently destroys its connections.
+	// Treat any connection returned by that interrupted dial as ended.
 	//
 	// The peer can still refuse the client's certificate. Connections sharing a
 	// Config may call it concurrently. Servers ignore it.

@@ -1391,6 +1391,31 @@ func TestConnectionFinishesCryptoStreamWhenReadKeysBecomeAvailable(t *testing.T)
 	}
 }
 
+func TestClientHandshakeCompleteSkipsPacketEndingInPeerClose(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	crypto := mocks.NewMockCryptoSetup(ctrl)
+	var calls int
+	tc := newClientTestConnection(t, ctrl, &Config{
+		OnClientHandshakeComplete: func() { calls++ },
+	}, false, connectionOptCryptoSetup(crypto))
+
+	data := []byte("handshake")
+	gomock.InOrder(
+		crypto.EXPECT().HandleMessage(data, protocol.EncryptionHandshake),
+		crypto.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventHandshakeComplete}),
+		crypto.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
+	)
+	packet, err := (&wire.CryptoFrame{Data: data}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	packet, err = (&wire.ConnectionCloseFrame{ReasonPhrase: "peer ended handshake"}).Append(packet, protocol.Version1)
+	require.NoError(t, err)
+
+	_, _, _, err = tc.conn.handleFrames(packet, tc.destConnID, protocol.EncryptionHandshake, nil, monotime.Now())
+	require.ErrorContains(t, err, "peer ended handshake")
+	require.True(t, tc.conn.handshakeComplete)
+	require.Zero(t, calls)
+}
+
 func TestConnectionHandshakeClient(t *testing.T) {
 	t.Run("without preferred address", func(t *testing.T) {
 		testConnectionHandshakeClient(t, false)
