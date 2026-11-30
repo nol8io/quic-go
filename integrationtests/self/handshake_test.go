@@ -10,6 +10,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -99,6 +100,327 @@ func TestHandshake(t *testing.T) {
 			defer serverConn.CloseWithError(0, "")
 		})
 	}
+}
+
+func TestClientHandshakeCompleteBeforeDialReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientUDP, serverUDP, closeLink := newSimnetLink(t, time.Millisecond)
+		defer closeLink(t)
+		server, err := quic.Listen(serverUDP, getTLSConfig(), &quic.Config{
+			OnClientHandshakeComplete: func() { t.Error("server called the client handshake callback") },
+		})
+		require.NoError(t, err)
+		defer server.Close()
+		tr := &quic.Transport{Conn: clientUDP}
+		defer tr.Close()
+
+		entered, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		var calls atomic.Int32
+		clientConfig := &quic.Config{OnClientHandshakeComplete: func() {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-resume
+			}
+		}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		var conn *quic.Conn
+		go func() {
+			defer close(done)
+			conn, err = tr.Dial(ctx, server.Addr(), getTLSClientConfig(), clientConfig)
+		}()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatalf("Dial returned before the callback: %v", err)
+		case <-ctx.Done():
+			t.Fatal("client did not reach local handshake completion")
+		}
+		// Let the dialer run until it blocks while the callback holds the worker.
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("Dial returned while the handshake callback was running")
+		default:
+		}
+		release()
+		<-done
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+		peer, err := server.Accept(ctx)
+		require.NoError(t, err)
+		defer peer.CloseWithError(0, "")
+		require.EqualValues(t, 1, calls.Load())
+	})
+}
+
+func TestClientHandshakeCompleteAfterDialEarlyReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rtt = 10 * time.Millisecond
+		clientUDP, serverUDP, closeLink := newSimnetLink(t, rtt)
+		defer closeLink(t)
+		serverTr := &quic.Transport{Conn: serverUDP}
+		defer serverTr.Close()
+		ln, err := serverTr.ListenEarly(getTLSConfig(), &quic.Config{Allow0RTT: true})
+		require.NoError(t, err)
+		defer ln.Close()
+		clientTLSConf := dialAndReceiveTicket(t, ln, clientUDP, nil)
+
+		tr := &quic.Transport{Conn: clientUDP}
+		defer tr.Close()
+		var calls atomic.Int32
+		clientConfig := &quic.Config{OnClientHandshakeComplete: func() { calls.Add(1) }}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		conn, err := tr.DialEarly(ctx, ln.Addr(), clientTLSConf, clientConfig)
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+		// The bubble's clock stands still while this goroutine runs, so the
+		// server's first flight, a round trip away, can't have arrived.
+		select {
+		case <-conn.HandshakeComplete():
+			t.Fatal("DialEarly waited for the handshake to complete")
+		default:
+		}
+		require.Zero(t, calls.Load())
+
+		select {
+		case <-conn.HandshakeComplete():
+		case <-ctx.Done():
+			t.Fatal("handshake did not complete")
+		}
+		require.EqualValues(t, 1, calls.Load())
+		require.True(t, conn.ConnectionState().Used0RTT)
+		peer, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		defer peer.CloseWithError(0, "")
+		select {
+		case <-peer.HandshakeComplete():
+		case <-ctx.Done():
+			t.Fatal("server handshake did not complete")
+		}
+		// Let the client process the rest of the handshake.
+		time.Sleep(10 * rtt)
+		require.EqualValues(t, 1, calls.Load())
+	})
+}
+
+func TestClientHandshakeCompleteSkipsTLSFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		early bool
+	}{
+		{name: "full handshake"},
+		{name: "after DialEarly returns", early: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientUDP, serverUDP, closeLink := newSimnetLink(t, 10*time.Millisecond)
+				defer closeLink(t)
+				server := &quic.Transport{Conn: serverUDP}
+				defer server.Close()
+				ln, err := server.ListenEarly(getTLSConfig(), &quic.Config{Allow0RTT: true})
+				require.NoError(t, err)
+				defer ln.Close()
+
+				clientTLS := getTLSClientConfig()
+				if tc.early {
+					clientTLS = dialAndReceiveTicket(t, ln, clientUDP, nil)
+				}
+				rejected := errors.New("test rejected server identity")
+				clientTLS.VerifyConnection = func(tls.ConnectionState) error { return rejected }
+				client := &quic.Transport{Conn: clientUDP}
+				defer client.Close()
+				var calls atomic.Int32
+				config := &quic.Config{OnClientHandshakeComplete: func() { calls.Add(1) }}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if tc.early {
+					conn, err := client.DialEarly(ctx, ln.Addr(), clientTLS, config)
+					require.NoError(t, err)
+					defer conn.CloseWithError(0, "")
+					// The simulated server's response is still one round trip away.
+					require.NoError(t, conn.Context().Err())
+					require.Zero(t, calls.Load())
+					select {
+					case <-conn.Context().Done():
+					case <-ctx.Done():
+						t.Fatal("resumed handshake did not report the verification error")
+					}
+					require.ErrorIs(t, context.Cause(conn.Context()), rejected)
+				} else {
+					conn, err := client.Dial(ctx, ln.Addr(), clientTLS, config)
+					require.Nil(t, conn)
+					require.ErrorIs(t, err, rejected)
+				}
+				synctest.Wait()
+				require.Zero(t, calls.Load())
+			})
+		})
+	}
+}
+
+// cancelDialOnLocalClose lets Dial select cancellation after the worker has
+// chosen its close reason and before it sends the close to the peer.
+type cancelDialOnLocalClose struct{ cancel context.CancelFunc }
+
+func (r cancelDialOnLocalClose) RecordEvent(event qlogwriter.Event) {
+	if e, ok := event.(qlog.ConnectionClosed); ok && e.Initiator == qlog.InitiatorLocal {
+		r.cancel()
+		synctest.Wait()
+	}
+}
+
+func (cancelDialOnLocalClose) Close() error { return nil }
+
+func TestClientHandshakeCancellationKeepsSelectedTLSClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientUDP, serverUDP, closeLink := newSimnetLink(t, time.Millisecond)
+		defer closeLink(t)
+		server := &quic.Transport{Conn: serverUDP}
+		defer server.Close()
+		listener, err := server.ListenEarly(getTLSConfig(), nil)
+		require.NoError(t, err)
+		defer listener.Close()
+		client := &quic.Transport{Conn: clientUDP}
+		defer client.Close()
+
+		ctx, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		dialCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		clientTLS := getTLSClientConfig()
+		clientTLS.VerifyConnection = func(tls.ConnectionState) error { return errors.New("rejected server certificate") }
+		result := make(chan error, 1)
+		go func() {
+			_, err := client.Dial(dialCtx, listener.Addr(), clientTLS, &quic.Config{
+				OnClientHandshakeComplete: func() { t.Error("failed verification completed the handshake") },
+				Tracer:                    newTracer(cancelDialOnLocalClose{cancel}),
+			})
+			result <- err
+		}()
+		peer, err := listener.Accept(ctx)
+		require.NoError(t, err)
+		defer peer.CloseWithError(0, "")
+		require.ErrorIs(t, <-result, context.Canceled)
+		select {
+		case <-peer.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("peer did not receive the selected TLS close")
+		}
+		closeErr, ok := errors.AsType[*quic.TransportError](context.Cause(peer.Context()))
+		require.True(t, ok)
+		require.True(t, closeErr.Remote)
+		require.Equal(t, quic.TransportErrorCode(0x12a), closeErr.ErrorCode) // CRYPTO_ERROR with TLS bad_certificate
+	})
+}
+
+// dialSelectContext holds the dialer's select until the peer has observed the
+// finished handshake. Its Done channel is then ready alongside HandshakeComplete.
+type dialSelectContext struct {
+	context.Context
+	release <-chan struct{}
+}
+
+func (c dialSelectContext) Done() <-chan struct{} {
+	<-c.release
+	return c.Context.Done()
+}
+
+func TestClientHandshakeCompleteAndCancellationBothReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientUDP, serverUDP, closeLink := newSimnetLink(t, time.Millisecond)
+		defer closeLink(t)
+		server, err := quic.Listen(serverUDP, getTLSConfig(), nil)
+		require.NoError(t, err)
+		defer server.Close()
+		client := &quic.Transport{Conn: clientUDP}
+		defer client.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
+
+		done := make(chan struct{})
+		var conn *quic.Conn
+		var dialErr error
+		go func() {
+			defer close(done)
+			conn, dialErr = client.Dial(dialSelectContext{ctx, gate}, server.Addr(), getTLSClientConfig(),
+				&quic.Config{OnClientHandshakeComplete: cancel})
+		}()
+		acceptCtx, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		peer, err := server.Accept(acceptCtx)
+		require.NoError(t, err)
+		defer peer.CloseWithError(0, "")
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		release()
+		<-done
+		if dialErr != nil {
+			require.ErrorIs(t, dialErr, context.Canceled)
+			require.Nil(t, conn)
+			return
+		}
+		require.NotNil(t, conn)
+		require.NoError(t, conn.CloseWithError(0, ""))
+	})
+}
+
+func TestClientHandshakeCompleteThenDialCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientUDP, serverUDP, closeLink := newSimnetLink(t, time.Millisecond)
+		defer closeLink(t)
+		server, err := quic.Listen(serverUDP, getTLSConfig(), nil)
+		require.NoError(t, err)
+		defer server.Close()
+		tr := &quic.Transport{Conn: clientUDP}
+		defer tr.Close()
+
+		entered, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		var calls atomic.Int32
+		clientConfig := &quic.Config{OnClientHandshakeComplete: func() {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-resume
+			}
+		}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		var conn *quic.Conn
+		go func() {
+			defer close(done)
+			conn, err = tr.Dial(ctx, server.Addr(), getTLSClientConfig(), clientConfig)
+		}()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatalf("Dial returned before the callback: %v", err)
+		case <-ctx.Done():
+			t.Fatal("client did not reach local handshake completion")
+		}
+		// HandshakeComplete stays open while the callback holds the worker, so
+		// the dialer observes the cancellation and waits for the worker.
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("Dial returned while the handshake callback was running")
+		default:
+		}
+		release()
+		<-done
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, conn)
+		require.EqualValues(t, 1, calls.Load())
+	})
 }
 
 func TestHandshakeConnectionStates(t *testing.T) {
