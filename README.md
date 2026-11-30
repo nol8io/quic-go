@@ -21,7 +21,7 @@ The fork exists for three changes that upstream doesn't have (changes 1, 2 and 5
   has completed, it chooses how the connection closes, so it has to learn of that
   moment before `Dial` returns. Upstream reports it then only to a `Config.Tracer`,
   which also receives an event for every packet. This fork adds
-  `Config.OnClientHandshakeComplete`, a callback for that moment alone.
+  `Config.OnClientHandshakeComplete`, a callback for that moment alone (decision D111).
 
 A Go library can't impose a `replace` directive on the applications that use it, so the
 changes ship as a fork with its own module path.
@@ -118,11 +118,12 @@ these changes.
    `.github/workflows/nol8-upstream.yml` runs them (see
    [Updating to a new upstream release](#updating-to-a-new-upstream-release) and
    [Ownership and security](#ownership-and-security)). None of them is part of the library.
-5. **Client handshake completion.** `Config.OnClientHandshakeComplete` lets a dialer
-   choose how to close a cancelled connection during handoff. It runs at most once on
-   the client worker when local TLS completes, before `Transport.Dial` returns the
-   connection. A 0-RTT `DialEarly` can return before it runs. If local TLS verification
-   fails after that early return, the callback never runs. The hook needs no packet tracer.
+5. **Client handshake completion.** This is decision D111 of the Data Path SDK.
+   `Config.OnClientHandshakeComplete` lets a dialer choose how to close a cancelled
+   connection during handoff. It runs at most once on the client worker when local TLS
+   completes, before `Transport.Dial` returns the connection. A 0-RTT `DialEarly` can
+   return before it runs. If local TLS verification fails after that early return, the
+   callback never runs. The hook needs no packet tracer.
    - The SDK team reviews changes to the fork's scope in the Go design. For this
      hook, tag the reviewed merge on `master` and update both SDK module pins to
      that tag before merging the SDK change. [Go design §7](https://nol8.atlassian.net/wiki/spaces/RD/pages/425230360) · [ARG-150 release handoff](https://nol8.atlassian.net/browse/ARG-150?focusedCommentId=23253)
@@ -302,7 +303,7 @@ The fork stays until upstream covers its library changes:
 - upstream no longer makes the writes and reads that change 2 removes, or offers a way to
   turn them off; and
 - upstream offers a client hook that runs once local TLS completes and before `Dial`
-  returns, without a tracer (change 5).
+  returns, without a tracer (change 5, D111).
 
 Then the SDK and Argus move back to upstream quic-go and this repository is archived. nol8
 is proposing upstream that the maximum packet size become a configuration option; change 5
