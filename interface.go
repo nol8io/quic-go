@@ -206,6 +206,36 @@ type Config struct {
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
 
+	// OnClientHandshakeComplete, when set, runs at most once on the client
+	// connection's worker when local TLS completes. It doesn't run if a later
+	// frame in the packet that completes TLS fails. The worker waits for it, so
+	// it must return promptly and must not call methods of the connection or
+	// its streams. Closing the connection or its [Transport], or waiting on the
+	// connection, from the callback can deadlock, since that waits for the
+	// worker.
+	//
+	// A dial without 0-RTT ([Dial], [Transport.Dial], [DialAddr]) returns the
+	// connection only after the callback has returned. A 0-RTT dial
+	// ([DialEarly], [Transport.DialEarly], [DialAddrEarly]) can return before
+	// the handshake completes, so the callback can run after it returns, or not
+	// at all if the handshake then fails.
+	//
+	// When handshake completion and cancellation or connection failure are
+	// both ready, the dial can return either the connection or an error.
+	// If the dial selects cancellation, it requests silent destruction. If
+	// the worker already selected a failure, it can still send that failure's
+	// CONNECTION_CLOSE even though the dial returns the cancellation cause.
+	//
+	// A caller that needs to own the close once the callback runs can dial
+	// with a context that stays live and use a compare-and-swap to decide
+	// whether cancellation or the callback owns the close. If cancellation
+	// wins, close the dedicated Transport and treat any connection returned
+	// by that interrupted dial as ended. The same first-close rule applies.
+	//
+	// The peer can still refuse the client's certificate. Connections sharing a
+	// Config may call it concurrently. Servers ignore it.
+	OnClientHandshakeComplete func()
+
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 }
 
